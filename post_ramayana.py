@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import time
 import requests
 from bs4 import BeautifulSoup
 
@@ -10,6 +12,21 @@ WEBHOOK_URL = os.environ.get("RAMAYANA_WEBHOOK_URL")
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; SriVaishnavaRamayanaBot/1.0)"
 }
+
+KANDA_INFO = {
+    1: ("Bāla-kāṇḍa", 0xD4AF37),       # Royal Gold
+    2: ("Ayodhyā-kāṇḍa", 0xC68B2E),    # Warm Ochre
+    3: ("Āraṇya-kāṇḍa", 0x8F9E4A),     # Forest Gold-Green
+    4: ("Kiṣkindhā-kāṇḍa", 0xB87333),  # Copper
+    5: ("Sundara-kāṇḍa", 0xE67E22),    # Saffron
+    6: ("Yuddha-kāṇḍa", 0xA93226),     # Crimson
+    7: ("Uttara-kāṇḍa", 0x7D6608),     # Deep Bronze
+}
+
+DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+MEANING_LABELS = ("meaning", "translation", "english translation", "purport")
+BHASHYA_LABELS = ("commentary", "bhashya", "bhāṣya", "govindaraja", "govindarāja", "notes", "explanation")
+WORD_LABELS = ("word-by-word", "word by word", "synonyms", "padaccheda")
 
 
 def load_state():
@@ -24,102 +41,228 @@ def save_state(state):
         json.dump(state, f, indent=2, ensure_ascii=False)
 
 
-def clean_text(el):
-    if not el:
-        return ""
-    lines = [line.strip() for line in el.get_text("\n").splitlines() if line.strip()]
-    return "\n".join(lines)
+def clean_line(text):
+    text = " ".join(text.split())
+    # Keep footnote markers like [1] neatly attached
+    text = re.sub(r"\s+\[(\d+)\]", r"[\1]", text)
+    return text.strip()
 
 
-def trim(text, limit=1000):
-    """Discord embed field value limit is 1024 chars."""
-    if len(text) <= limit:
-        return text
-    return text[: limit - 3].rstrip() + "..."
+def chunk_text(text, max_len=3600):
+    """Splits long text at paragraph, sentence, or space boundaries."""
+    if not text:
+        return []
+    chunks = []
+    remaining = text.strip()
+    while len(remaining) > max_len:
+        split_at = remaining.rfind("\n\n", 0, max_len)
+        if split_at == -1:
+            split_at = remaining.rfind("\n", 0, max_len)
+        if split_at == -1:
+            split_at = remaining.rfind(". ", 0, max_len)
+        if split_at == -1:
+            split_at = remaining.rfind(" ", 0, max_len)
+        if split_at == -1:
+            split_at = max_len
+        chunks.append(remaining[:split_at].strip())
+        remaining = remaining[split_at:].strip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+def fetch_page(url, retries=3):
+    """Fetches a URL with retry logic for temporary network hiccups."""
+    for attempt in range(retries):
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=20)
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            return resp.text
+        except requests.RequestException as e:
+            if attempt == retries - 1:
+                raise
+            print(f"Fetch retry {attempt + 1}/{retries} for {url}: {e}")
+            time.sleep(2 * (attempt + 1))
+    return None
+
+
+def is_label_line(text, keywords):
+    low = text.lower().strip(" :–-")
+    return any(low == kw or low.startswith(kw + ":") for kw in keywords)
+
+
+def parse_sloka_html(html):
+    """Adaptively parses sloka sections even if site headings or layout shift."""
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script", "style", "nav", "header", "footer", "aside", "form", "button"]):
+        tag.decompose()
+
+    main = soup.find("main") or soup.find("article") or soup.body
+    if not main:
+        return None
+
+    # Collect clean leaf blocks in reading order
+    blocks = []
+    for el in main.find_all(["h1", "h2", "h3", "h4", "p", "div", "blockquote"]):
+        if el.name == "div" and el.find(["p", "div", "h1", "h2", "h3", "h4", "blockquote"]):
+            continue
+        txt = clean_line(el.get_text(" ", strip=True))
+        if txt and (not blocks or blocks[-1] != txt):
+            blocks.append(txt)
+
+    if not blocks:
+        return None
+
+    # Extract chapter/sarga title if present before the sloka
+    chapter_title = ""
+    start_idx = 0
+    for i, b in enumerate(blocks):
+        if "chapter" in b.lower() or "sarga" in b.lower():
+            if len(b) < 120:
+                chapter_title = b
+        if DEVANAGARI_RE.search(b):
+            start_idx = i
+            break
+
+    content = blocks[start_idx:]
+    sections = {
+        "chapter": chapter_title,
+        "sanskrit": [],
+        "transliteration": [],
+        "word_by_word": [],
+        "meaning": [],
+        "bhashya": [],
+    }
+
+    stage = "sanskrit"
+    for line in content:
+        # Ignore stray site footer/copyright lines
+        low = line.lower()
+        if any(skip in low for skip in ("all rights reserved", "copyright ©", "previous text", "next text")):
+            continue
+
+        # Explicit label switching if the site uses headings
+        if is_label_line(line, WORD_LABELS):
+            stage = "word_by_word"
+            continue
+        if is_label_line(line, MEANING_LABELS):
+            stage = "meaning"
+            continue
+        if is_label_line(line, BHASHYA_LABELS):
+            stage = "bhashya"
+            continue
+
+        has_deva = bool(DEVANAGARI_RE.search(line))
+        if stage == "sanskrit":
+            if has_deva:
+                sections["sanskrit"].append(line)
+            else:
+                sections["transliteration"].append(line)
+                stage = "transliteration"
+        elif stage == "transliteration":
+            if "=" in line and ";" in line:
+                sections["word_by_word"].append(line)
+                stage = "word_by_word"
+            elif len(line.split()) <= 25 and not line.endswith("."):
+                sections["transliteration"].append(line)
+            else:
+                sections["meaning"].append(line)
+                stage = "meaning"
+        elif stage == "word_by_word":
+            if "=" in line:
+                sections["word_by_word"].append(line)
+            else:
+                sections["meaning"].append(line)
+                stage = "meaning"
+        elif stage == "meaning":
+            # Once the first full meaning paragraph is captured, subsequent paragraphs go to bhashya
+            if sections["meaning"]:
+                sections["bhashya"].append(line)
+                stage = "bhashya"
+            else:
+                sections["meaning"].append(line)
+        else:
+            sections["bhashya"].append(line)
+
+    return {
+        "chapter": sections["chapter"],
+        "sanskrit": "\n".join(sections["sanskrit"]).strip(),
+        "transliteration": "\n".join(sections["transliteration"]).strip(),
+        "word_by_word": "\n\n".join(sections["word_by_word"]).strip(),
+        "meaning": "\n\n".join(sections["meaning"]).strip(),
+        "bhashya": "\n\n".join(sections["bhashya"]).strip(),
+    }
 
 
 def fetch_ramayana_sloka(k, s, v):
     url = f"{BASE_URL}/{k}/{s}/{v}"
-    resp = requests.get(url, headers=HEADERS, timeout=20)
-    if resp.status_code == 404:
+    html = fetch_page(url)
+    if not html:
         return None, url
+    parsed = parse_sloka_html(html)
+    if not parsed or not (parsed["sanskrit"] or parsed["meaning"]):
+        return None, url
+    return parsed, url
+
+
+def send_embed(embed):
+    resp = requests.post(WEBHOOK_URL, json={"embeds": [embed]}, timeout=15)
+    if resp.status_code == 429:
+        retry_after = resp.json().get("retry_after", 2)
+        time.sleep(float(retry_after) + 0.5)
+        resp = requests.post(WEBHOOK_URL, json={"embeds": [embed]}, timeout=15)
     resp.raise_for_status()
+    time.sleep(1.1)
 
-    soup = BeautifulSoup(resp.text, "html.parser")
-    for tag in soup(["script", "style", "nav", "header", "footer", "aside"]):
-        tag.decompose()
 
-    main = soup.find("main") or soup.find("article") or soup.body
-    full_text = clean_text(main)
-    if not full_text:
-        return None, url
-
-    # Split into rough sections based on common headings on commentary pages
-    sloka_text = ""
-    meaning_text = ""
-    bhashya_text = ""
-
-    lower = full_text.lower()
-    # Try to detect where meaning / commentary start
-    m_idx = next(
-        (lower.find(h) for h in ["meaning:", "translation:", "english translation", "meaning\n"] if lower.find(h) != -1),
-        -1,
-    )
-    b_idx = next(
-        (lower.find(h) for h in ["commentary", "bhāṣya", "bhashya", "govindaraja", "govindarāja", "notes:"] if lower.find(h) != -1),
-        -1,
-    )
-
-    if m_idx != -1 and b_idx != -1 and b_idx > m_idx:
-        sloka_text = full_text[:m_idx].strip()
-        meaning_text = full_text[m_idx:b_idx].strip()
-        bhashya_text = full_text[b_idx:].strip()
-    elif m_idx != -1:
-        sloka_text = full_text[:m_idx].strip()
-        meaning_text = full_text[m_idx:].strip()
-    else:
-        # Fallback: put the entire extracted text cleanly in description
-        sloka_text = full_text
-
-    return {
-        "sloka": sloka_text,
-        "meaning": meaning_text,
-        "bhashya": bhashya_text,
-    }, url
+def post_section(heading, text, color, kanda_name, k, s, v, url=None, wrap=None):
+    if not text:
+        return
+    chunks = chunk_text(text, max_len=3600)
+    total = len(chunks)
+    for i, chunk in enumerate(chunks, start=1):
+        body = f"{wrap}{chunk}{wrap}" if wrap else chunk
+        title = f"{heading}  ({i}/{total})" if total > 1 else heading
+        embed = {
+            "title": title,
+            "description": body,
+            "color": color,
+            "footer": {
+                "text": f"Śrī Vālmīki Rāmāyaṇa • {kanda_name} {k}.{s}.{v}"
+                + (f" • Part {i} of {total}" if total > 1 else "")
+            },
+        }
+        if url and i == 1:
+            embed["url"] = url
+        send_embed(embed)
 
 
 def post_to_discord(data, k, s, v, url):
     if not WEBHOOK_URL:
         raise ValueError("RAMAYANA_WEBHOOK_URL secret is not set.")
 
-    fields = []
-    if data["meaning"]:
-        fields.append({
-            "name": "📖 Meaning",
-            "value": trim(data["meaning"], 1000),
-            "inline": False,
-        })
-    if data["bhashya"]:
-        fields.append({
-            "name": "🪔 Bhashya / Commentary",
-            "value": trim(data["bhashya"], 1000),
-            "inline": False,
-        })
+    kanda_name, theme_color = KANDA_INFO.get(k, (f"Kanda {k}", 0xD4AF37))
+    subtitle = f"{data['chapter']}\n" if data.get("chapter") else ""
 
-    embed = {
-        "title": f"Valmiki Ramayana • {k}.{s}.{v}",
+    # Header card introducing today's sloka
+    send_embed({
+        "title": f"🪔 Śrī Vālmīki Rāmāyaṇa — {kanda_name} ({k}.{s}.{v})",
         "url": url,
-        "description": trim(data["sloka"], 3800),
-        "color": 0xD4AF37,
-        "fields": fields,
-        "footer": {
-            "text": f"Kanda {k}, Sarga {s}, Sloka {v} • Daily Sri Vaishnava Sloka"
-        },
-    }
+        "description": f"{subtitle}━━━━━━━━━━━━━━━━━━━━",
+        "color": theme_color,
+        "footer": {"text": "Daily Sri Vaishnava Sloka • Read in sequence"},
+    })
 
-    resp = requests.post(WEBHOOK_URL, json={"embeds": [embed]}, timeout=15)
-    resp.raise_for_status()
-    print(f"Posted Ramayana {k}.{s}.{v}")
+    # Separate clean heading & embed for every available section
+    post_section("🕉️ Sanskrit Sloka", data["sanskrit"], theme_color, kanda_name, k, s, v, wrap="**")
+    post_section("🔤 Transliteration", data["transliteration"], 0xC9A227, kanda_name, k, s, v, wrap="*")
+    post_section("📝 Word-by-Word", data["word_by_word"], 0xA68A2D, kanda_name, k, s, v)
+    post_section("📖 Meaning", data["meaning"], 0x8E7324, kanda_name, k, s, v)
+    post_section("📜 Bhashya / Commentary", data["bhashya"], 0xB8860B, kanda_name, k, s, v)
+
+    print(f"Posted {kanda_name} {k}.{s}.{v} successfully.")
 
 
 def main():
@@ -128,15 +271,13 @@ def main():
 
     data, url = fetch_ramayana_sloka(k, s, v)
 
-    # Roll over to next sarga if sloka 404s
+    # Auto-rollover: next sarga -> next kanda -> restart at Bala Kanda
     if data is None:
         s, v = s + 1, 1
         data, url = fetch_ramayana_sloka(k, s, v)
-
-        # Roll over to next kanda if sarga 404s
         if data is None:
             k, s, v = k + 1, 1, 1
-            if k > 6:  # Restart after Yuddha Kanda
+            if k > 7:
                 k = 1
             data, url = fetch_ramayana_sloka(k, s, v)
 
@@ -146,6 +287,10 @@ def main():
 
     post_to_discord(data, k, s, v, url)
     save_state({"kanda": k, "sarga": s, "sloka": v + 1})
+
+
+if __name__ == "__main__":
+    main()
 
 
 if __name__ == "__main__":
